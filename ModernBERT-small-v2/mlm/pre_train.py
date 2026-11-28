@@ -91,7 +91,7 @@ data_collator = DataCollatorForLanguageModeling(
 # 4. TRAINING ARGUMENTS
 training_args = TrainingArguments(
     output_dir=OUTPUT_DIR,
-    num_train_epochs=2,
+    num_train_epochs=1,
     fp16=False,
     bf16=True,
     per_device_train_batch_size=64,
@@ -101,6 +101,8 @@ training_args = TrainingArguments(
     gradient_checkpointing_kwargs={
         "use_reentrant": False
     },  # Required with frozen inputs
+    optim="adamw_torch_fused",
+    group_by_length=True,
     learning_rate=5e-4,
     lr_scheduler_type="cosine",
     warmup_steps=1000,
