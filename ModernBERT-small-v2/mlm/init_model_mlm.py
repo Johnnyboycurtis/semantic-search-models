@@ -20,6 +20,9 @@ from transformers import (
 
 TEACHER_ID = "Alibaba-NLP/gte-modernbert-base"
 DEFAULT_DATASET_ID = "johnnyboycurtis/Philosophy-of-Economics"
+NPR_DATASET_ID = "sentence-transformers/npr"
+NPR_SAMPLE_SIZE = 5000
+NPR_SAMPLE_SEED = 12345
 OUTPUT_PATH = "./models/base-model"
 STUDENT_MAX_LENGTH = 2048  # Realistic 1k-2k token target for the small model
 
@@ -168,18 +171,6 @@ def project_layer(
     _copy_weight(s_layer.mlp.Wo.weight, s_mlp_wo_final)
 
 
-def _extract_texts(batch: dict) -> list[str]:
-    """Extract text strings, concatenating `text` and `gemma4_text` if both exist."""
-    if "text" in batch and "gemma4_text" in batch:
-        return [
-            f"{t or ''}\n{g or ''}".strip()
-            for t, g in zip(batch["text"], batch["gemma4_text"])
-        ]
-    if "text" in batch:
-        return [t or "" for t in batch["text"]]
-    raise ValueError(f"Expected 'text' column in dataset, found: {list(batch.keys())}")
-
-
 def initialize_with_guide(DATASET_FILE_PATH: str | None = None) -> ModernBertModel:
     print(f"Loading Teacher ({TEACHER_ID}) for GUIDE initialization...")
     teacher = AutoModel.from_pretrained(
@@ -208,11 +199,26 @@ def initialize_with_guide(DATASET_FILE_PATH: str | None = None) -> ModernBertMod
         if len(sample_ds) > 50000:
             sample_ds = sample_ds.select(range(50000))
 
+    if "gemma4_text" in sample_ds.column_names:
+        texts = [
+            f"{t or ''}\n{g or ''}".strip()
+            for t, g in zip(sample_ds["text"], sample_ds["gemma4_text"])
+        ]
+    else:
+        texts = [t or "" for t in sample_ds["text"]]
+
+    print(f"Loading NPR sample ({NPR_SAMPLE_SIZE} rows, seed={NPR_SAMPLE_SEED}): {NPR_DATASET_ID}")
+    npr_ds = load_dataset(NPR_DATASET_ID, split="train").shuffle(seed=NPR_SAMPLE_SEED)
+    npr_ds = npr_ds.select(range(min(NPR_SAMPLE_SIZE, len(npr_ds))))
+    texts.extend(
+        f"{title or ''} \n\n {body or ''}".strip()
+        for title, body in zip(npr_ds["title"], npr_ds["body"])
+    )
+
     counts = np.zeros(teacher.config.vocab_size, dtype=np.float64)
-    for i in range(0, len(sample_ds), 1000):
-        texts = _extract_texts(sample_ds[i : i + 1000])
+    for i in range(0, len(texts), 1000):
         batch_ids = tokenizer(
-            texts, truncation=True, max_length=STUDENT_MAX_LENGTH
+            texts[i : i + 1000], truncation=True, max_length=STUDENT_MAX_LENGTH
         )["input_ids"]
         flat_ids = np.fromiter((tid for seq in batch_ids for tid in seq), dtype=np.int64)
         counts += np.bincount(flat_ids, minlength=teacher.config.vocab_size)
