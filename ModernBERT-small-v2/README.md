@@ -34,11 +34,12 @@ Instead of starting from random weights, we used **Guided Initialization (GUIDE)
 *   **Layer 0 Only (Layers 1–11 Random):** Per the GUIDE paper (Tables 7 & 8), projecting more than Layer 0 traps deeper layers in rigid teacher subspaces and hurts final quality. We project only Layer 0 (`Wqkv` via `M`, `Wo`/`mlp.Wo` via `M^T`, and norm-ranked head/GeGLU neuron slicing) and leave Layers 1–11 randomly initialized so they can adapt freely to the 384-dim width.
 *   **Config Inheritance:** Clones `gte-modernbert-base`'s `rope_parameters`, `global_attn_every_n_layers`, and `layer_norm_eps` into a native 12-layer `ModernBertConfig` at `max_position_embeddings=2048`.
 
-### 3. General Language Understanding (MLM)
-The initialized model underwent **Masked Language Modeling (MLM)** on our hybrid corpus. 
-*   **Objective:** Re-align the transferred weights to the new 12-layer depth and 384-width.
+### 3. General Language Understanding (Short MLM Warmup)
+The initialized model undergoes a **short, targeted Masked Language Modeling (MLM) warmup** (`mlm/pre_train.py`) on our hybrid corpus before Stage 3 (MiniLMv2).
+*   **Objective:** Wake up the randomly initialized Layers 1–11 and align their GeGLU and residual representations to the 12-layer depth and 384-width.
+*   **Protecting SVD Embeddings:** `tok_embeddings` stays frozen while the untied `decoder.weight` trains, preserving the SVD-initialized token space until Stage 3 unfreezes all weights.
 *   **Masking:** Increased masking probability (30%) to force deeper semantic reasoning.
-*   **Outcome:** A robust base model that understands context, grammar, and domain-specific terminology.
+*   **Outcome:** A stabilized base model ready for MiniLMv2 attention-relation distillation.
 
 ### 4. Dense Knowledge Distillation (The GTE Strategy)
 The final stage transforms the MLM model into a retrieval expert by distilling knowledge from `Alibaba-NLP/gte-modernbert-base`.
@@ -139,15 +140,16 @@ Instead of random initialization or slicing all 12 layers, we use **Guided Initi
 
 ---
 
-### Phase 3: MLM Pre-Training (`mlm/pre_train.py`)
-**Goal:** Adapt the initialized "skeleton" to the specific 12-layer depth and 384-width.
+### Phase 3: Short MLM Warmup (`mlm/pre_train.py`)
+**Goal:** Wake up Layers 1–11 and adapt the initialized "skeleton" to the 12-layer depth and 384-width before MiniLMv2.
 
-While Phase 2 gave us a head start, the model's internal layers (1–11) are still effectively blank. We use **Masked Language Modeling (MLM)** to train the model to predict hidden words.
+While Phase 2 gave us a head start, Layers 1–11 are still randomly initialized. We run a **short, targeted Masked Language Modeling (MLM) warmup** (e.g., 5,000–10,000 steps) so those layers learn basic syntax and feature representations before Stage 3 asks Layer 11 to match the teacher's attention relations.
 
 **The Technique:**
+*   **Frozen `tok_embeddings` + Untied Decoder:** `tok_embeddings` remains frozen while the untied `decoder.weight` trains, protecting the SVD-initialized token vectors during warmup (all weights are unfrozen afterward in Stage 3).
 *   **High Masking Rate:** We use a **30% masking probability** (higher than the standard 15%). This makes the "reconstruction" task harder, forcing the model to learn deeper context rather than just local word patterns.
 *   **ModernBERT Features:** We leverage RoPE (Rotary Positional Embeddings) and GeGLU activations, allowing the model to handle contexts up to **1024 tokens** efficiently.
-*   **Result:** This produces a "Base" model that is a general-purpose language expert but not yet a retrieval expert.
+*   **Result:** A stabilized "Base" model ready for MiniLMv2 relation distillation.
 
 ---
 

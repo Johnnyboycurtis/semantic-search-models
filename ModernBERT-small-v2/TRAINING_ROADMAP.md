@@ -18,17 +18,18 @@ Every stage below has one specific job, and each design choice is explained so a
 
 ---
 
-## Stage 2: MLM Warmup (Optional — Skipped on Clean Restart)
+## Stage 2: Short, Targeted MLM Warmup (Next Step)
 
-- **Scripts:** `ModernBERT-small-v2/mlm/pre_train.py` and `ModernBERT-small-v2/mlm/pre_train_phase1b_optional.py`
-- **Why It Is Optional:** Masked language modeling teaches token reconstruction (guessing masked words), not semantic search. Because Stage 3 (MiniLMv2) transfers attention structure directly from `gte-modernbert-base`, you can skip MLM on a clean restart and go straight from `./mlm/models/base-model` into Stage 3.
+- **Scripts:** `ModernBERT-small-v2/mlm/pre_train.py` (and `ModernBERT-small-v2/mlm/pre_train_phase1b_optional.py` if longer context is needed)
+- **Input Checkpoint:** `ModernBERT-small-v2/mlm/models/base-model`
+- **Why We Run a Short Warmup:** Because Stage 1 only projected Layer zero and left Layers one through eleven randomly initialized, a short, targeted MLM warmup (around five thousand to ten thousand steps at thirty percent masking and one-thousand-twenty-four-token context) wakes up Layers one through eleven and stabilizes their GeGLU and residual representations before MiniLMv2. Freezing `tok_embeddings` while untying and training `decoder.weight` protects the SVD-initialized token vectors during this warmup.
 
 ---
 
-## Stage 3: MiniLMv2 Relation Distillation (Next Step)
+## Stage 3: MiniLMv2 Relation Distillation
 
 - **Script:** `ModernBERT-small-v2/minilmv2_distill.py`
-- **Input Checkpoint:** `ModernBERT-small-v2/mlm/models/base-model`, with **all student weights unfrozen**.
+- **Input Checkpoint:** Output checkpoint from Stage 2 (`mlm-model/final`), with **all student weights unfrozen** (including `tok_embeddings` and Layer zero so the full network can co-adapt).
 - **Output Checkpoint:** `./minilmv2-student/final`
 - **What It Teaches the Model (Internal Engine):** Instead of looking at final sentence vectors, MiniLMv2 works inside the Transformer on raw, unlabeled text (five-hundred-twelve-token packed chunks). It teaches your student's final layer (layer eleven) to mimic the Query-Query, Key-Key, and Value-Value attention relations of teacher layer seventeen using forty-eight relation heads.
 - **Why It Matters:** It transfers *how the teacher reads and connects tokens* directly into your six-head student without needing matching head counts.
