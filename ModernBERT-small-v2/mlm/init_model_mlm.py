@@ -21,7 +21,7 @@ from transformers import (
 TEACHER_ID = "Alibaba-NLP/gte-modernbert-base"
 DEFAULT_DATASET_ID = "johnnyboycurtis/Philosophy-of-Economics"
 NPR_DATASET_ID = "sentence-transformers/npr"
-NPR_SAMPLE_SIZE = 5000
+NPR_SAMPLE_SIZE = 100000
 NPR_SAMPLE_SEED = 12345
 OUTPUT_PATH = "./models/base-model"
 STUDENT_MAX_LENGTH = 2048  # Realistic 1k-2k token target for the small model
