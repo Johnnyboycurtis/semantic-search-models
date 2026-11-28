@@ -6,12 +6,14 @@ ModernBERT-small-v2 is a high-efficiency, 384-dimensional embedding model built 
 
 | Feature | Specification |
 | :--- | :--- |
-| **Base Architecture** | ModernBERT (RoPE, GeGLU, Unpadding, Flash Attention) |
+| **Base Architecture** | ModernBERT (RoPE, GeGLU, Unpadding, Flash/SDPA Attention) |
 | **Layers** | 12 (Deep) |
 | **Hidden Dimension** | 384 (Narrow/Efficient) |
-| **Max Context** | 1024 Tokens |
+| **Attention Heads** | 6 (64-dim head size) |
+| **GeGLU Intermediate** | 768 (4.0x pre-gate expansion) |
+| **Max Context** | 2048 Tokens |
 | **Embedding Dim** | 384 |
-| **Training Paradigm** | GUIDE Initialization $\to$ MLM $\to$ MSE Distillation |
+| **Training Paradigm** | GUIDE Init (SVD + Layer 0) $\to$ MiniLMv2 $\to$ Cosine+MSE Distillation $\to$ Hard-Negative Fine-Tuning |
 
 ---
 
@@ -27,9 +29,10 @@ To ensure the model understands both casual search queries and complex academic 
 *   **General Web:** FineWiki (English).
 
 ### 2. Structural Initialization (The GUIDE Strategy)
-Instead of starting from random weights, we used **Guided Initialization (GUIDE)** to transfer the "DNA" of `ModernBERT-base` (768-dim) into our student (384-dim).
-*   **Embedding Projection:** We used PCA to project the teacher's embedding space down to 384 dimensions.
-*   **Layer 0 Transfer:** The teacher’s first layer weights were projected and sliced to initialize the student, providing a "head start" on language modeling.
+Instead of starting from random weights, we used **Guided Initialization (GUIDE)** (`mlm/init_model_mlm.py`) to transfer the "DNA" of `Alibaba-NLP/gte-modernbert-base` (22 layers, 768-dim, 12 heads) into our student (12 layers, 384-dim, 6 heads, 2,048-token max context):
+*   **Frequency-Weighted SVD (No Mean-Centering):** We compress the teacher's token embeddings from 768 down to 384 dimensions using exact SVD (rather than PCA, which shifts the origin and distorts dot products), weighted with `sqrt(count + 1)` on `johnnyboycurtis/Philosophy-of-Economics` (`87.03%` variance retained) and unweighted projection to preserve token norms.
+*   **Layer 0 Only (Layers 1–11 Random):** Per the GUIDE paper (Tables 7 & 8), projecting more than Layer 0 traps deeper layers in rigid teacher subspaces and hurts final quality. We project only Layer 0 (`Wqkv` via `M`, `Wo`/`mlp.Wo` via `M^T`, and norm-ranked head/GeGLU neuron slicing) and leave Layers 1–11 randomly initialized so they can adapt freely to the 384-dim width.
+*   **Config Inheritance:** Clones `gte-modernbert-base`'s `rope_parameters`, `global_attn_every_n_layers`, and `layer_norm_eps` into a native 12-layer `ModernBertConfig` at `max_position_embeddings=2048`.
 
 ### 3. General Language Understanding (MLM)
 The initialized model underwent **Masked Language Modeling (MLM)** on our hybrid corpus. 
@@ -124,15 +127,15 @@ Before training begins, we aggregate four high-quality data sources to ensure th
 ---
 
 ### Phase 2: Model Initialization (`mlm/init_model_mlm.py`)
-**Goal:** To inherit the structural intelligence of a larger model.
+**Goal:** To inherit the structural intelligence of `Alibaba-NLP/gte-modernbert-base` without trapping deeper layers.
 
-We define a **Deep & Narrow** architecture: 12 layers deep (to allow for complex multi-hop reasoning) but only 384 dimensions wide (to keep the model fast and the storage footprint small).
+We define a **Deep & Narrow** architecture: 12 layers deep (to allow for complex multi-hop reasoning), 384 dimensions wide (6 attention heads at 64-dim each, 768 GeGLU intermediate size, `max_position_embeddings=2048`) to keep the model fast and the storage footprint small.
 
 **The Technique (GUIDE):**
-Instead of random initialization, we use **Guided Initialization (GUIDE)** from the `ModernBERT-base` teacher:
-1.  **Embedding PCA:** We take the teacher’s 768-dim embeddings and use Principal Component Analysis (PCA) to project them down to 384-dim. This preserves the semantic relationships the teacher already learned.
-2.  **Layer Projection:** We take the teacher’s first layer and project its weights into the student’s dimensions.
-3.  **Structural Transfer:** By initializing the student with these projected weights, the model starts Phase 3 already understanding basic syntax and word relationships.
+Instead of random initialization or slicing all 12 layers, we use **Guided Initialization (GUIDE)** from `Alibaba-NLP/gte-modernbert-base`:
+1.  **Frequency-Weighted SVD:** We take the teacher's 768-dim token embeddings and use exact SVD (preserving origin and dot products without PCA mean-centering) to project them down to 384-dim (`87.03%` variance retained).
+2.  **Layer 0 Projection Only:** We project only Layer 0 (`Wqkv` via `M`, `Wo`/`mlp.Wo` via `M^T`, with joint L2-norm top-k head and GeGLU neuron selection) and leave Layers 1–11 randomly initialized per GUIDE Tables 7 & 8.
+3.  **Unfrozen Co-Adaptation:** All student weights remain trainable in downstream distillation so the 384-dim space and Layers 1–11 can co-adapt.
 
 ---
 

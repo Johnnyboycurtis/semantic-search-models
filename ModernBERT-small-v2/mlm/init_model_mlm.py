@@ -1,3 +1,4 @@
+import copy
 import os
 import shutil
 
@@ -18,51 +19,30 @@ from transformers import (
 # ==========================================
 
 TEACHER_ID = "Alibaba-NLP/gte-modernbert-base"
+DEFAULT_DATASET_ID = "johnnyboycurtis/Philosophy-of-Economics"
 OUTPUT_PATH = "./models/base-model"
+STUDENT_MAX_LENGTH = 2048  # Realistic 1k-2k token target for the small model
 
 # Per the GUIDE paper (Tables 7 & 8), initialize only Layer 0 from the teacher
 # and leave Layers 1-11 randomly initialized so deeper layers can freely adapt
 # to the 384-dim width.
 
 
-def build_student_config(vocab_size: int, pad_token_id: int) -> ModernBertConfig:
-    """Build the custom 'Deep & Narrow' 12-layer, 384-dim ModernBERT student config."""
+def build_student_config(teacher_config: ModernBertConfig) -> ModernBertConfig:
+    """Build a 12-layer, 384-dim student config inheriting RoPE/attention settings."""
     return ModernBertConfig(
-        # Keeping this at 384 ensures your vector storage costs remain identical.
         hidden_size=384,
-        # --- DEPTH (Doubled) ---
-        # We move from 6 layers to 12.
-        # This matches the depth of standard DistilBERT/MiniLM models, allowing
-        # for significantly more complex semantic reasoning (multi-hop logic).
         num_hidden_layers=12,
-        # --- HEADS (Unchanged) ---
-        # 384 / 64 = 6. This must stay 6 to preserve the 64-dim head size.
         num_attention_heads=6,
-        # --- FFN CAPACITY (Principled Increase) ---
-        # In your previous Small model, you used intermediate_size=576.
-        # While mathematically valid for GeGLU (1.5x * 2 = 3.0x total),
-        # it is very thin for a 12-layer model.
-        #
-        # Standard BERT/ModernBERT scaling usually targets a 4.0x total expansion.
-        # Calculation:
-        #   Target Expansion: 384 * 4.0 = 1536 total units.
-        #   GeGLU Split: 1536 / 2 = 768.
-        #
-        # We set this to 768 or 1152.
-        # 1152 preserves the *exact* ratio of the Base model (Base is 1152 for 768 input).
-        # Since we are 384 input (half of base), 1152 is actually a massive 6x expansion (3x split).
-        #
-        # RECOMMENDATION: 768.
-        # This gives you a 4.0x total expansion (standard for deep models),
-        # ensuring the deeper layers have enough "memory" without bloating compute.
-        intermediate_size=768,
-        # --- Standard ModernBERT Settings ---
-        hidden_activation="gelu",
-        max_position_embeddings=1024,  # Keep 1024 or bump to 2048 if your RAG chunks are larger
-        vocab_size=vocab_size,
-        pad_token_id=pad_token_id,
-        # Note: attn_implementation="flash_attention_2" is intentionally omitted here;
-        # it is a model-loading argument passed at training time with bfloat16.
+        intermediate_size=768,  # 4.0x GeGLU expansion (384 * 4 / 2)
+        hidden_activation=teacher_config.hidden_activation,
+        max_position_embeddings=STUDENT_MAX_LENGTH,
+        vocab_size=teacher_config.vocab_size,
+        pad_token_id=teacher_config.pad_token_id,
+        global_attn_every_n_layers=teacher_config.global_attn_every_n_layers,
+        local_attention=teacher_config.local_attention,
+        rope_parameters=copy.deepcopy(teacher_config.rope_parameters),
+        layer_norm_eps=teacher_config.layer_norm_eps,
     )
 
 
@@ -188,17 +168,25 @@ def project_layer(
     _copy_weight(s_layer.mlp.Wo.weight, s_mlp_wo_final)
 
 
-def initialize_with_guide(DATASET_FILE_PATH: str) -> ModernBertModel:
+def _extract_texts(batch: dict) -> list[str]:
+    """Extract text strings, concatenating `text` and `gemma4_text` if both exist."""
+    if "text" in batch and "gemma4_text" in batch:
+        return [
+            f"{t or ''}\n{g or ''}".strip()
+            for t, g in zip(batch["text"], batch["gemma4_text"])
+        ]
+    if "text" in batch:
+        return [t or "" for t in batch["text"]]
+    raise ValueError(f"Expected 'text' column in dataset, found: {list(batch.keys())}")
+
+
+def initialize_with_guide(DATASET_FILE_PATH: str | None = None) -> ModernBertModel:
     print(f"Loading Teacher ({TEACHER_ID}) for GUIDE initialization...")
     teacher = AutoModel.from_pretrained(
         TEACHER_ID, trust_remote_code=True, torch_dtype=torch.float32
     )
 
-    student_config = build_student_config(
-        vocab_size=teacher.config.vocab_size,
-        pad_token_id=teacher.config.pad_token_id,
-    )
-    assert len(LAYER_MAP) == student_config.num_hidden_layers
+    student_config = build_student_config(teacher.config)
 
     print("Initializing Blank Student...")
     student = ModernBertModel(student_config).to(dtype=torch.float32)
@@ -206,18 +194,25 @@ def initialize_with_guide(DATASET_FILE_PATH: str) -> ModernBertModel:
     # --- Step A: Compress Embeddings via Frequency-Weighted Exact SVD ---
     print("GUIDE Step A: Compressing Embeddings (768 -> 384) via Frequency-Weighted SVD...")
 
-    # 1. Count token frequencies on a fast 50k-row sample of the corpus
+    # 1. Load corpus sample (local parquet if provided, otherwise default HF dataset)
     tokenizer = AutoTokenizer.from_pretrained(TEACHER_ID)
-    sample_ds = load_dataset(
-        "parquet",
-        data_files={"train": DATASET_FILE_PATH},
-        split="train[:50000]",
-    )
+    if DATASET_FILE_PATH:
+        sample_ds = load_dataset(
+            "parquet",
+            data_files={"train": DATASET_FILE_PATH},
+            split="train[:50000]",
+        )
+    else:
+        print(f"Loading default dataset: {DEFAULT_DATASET_ID}")
+        sample_ds = load_dataset(DEFAULT_DATASET_ID, split="train")
+        if len(sample_ds) > 50000:
+            sample_ds = sample_ds.select(range(50000))
 
     counts = np.zeros(teacher.config.vocab_size, dtype=np.float64)
     for i in range(0, len(sample_ds), 1000):
+        texts = _extract_texts(sample_ds[i : i + 1000])
         batch_ids = tokenizer(
-            sample_ds[i : i + 1000]["text"], truncation=True, max_length=1024
+            texts, truncation=True, max_length=STUDENT_MAX_LENGTH
         )["input_ids"]
         flat_ids = np.fromiter((tid for seq in batch_ids for tid in seq), dtype=np.int64)
         counts += np.bincount(flat_ids, minlength=teacher.config.vocab_size)
