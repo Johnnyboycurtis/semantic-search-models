@@ -9,6 +9,7 @@ after this script completes.
 
 import os
 import torch
+import transformers
 from datasets import load_dataset
 from transformers import (
     AutoTokenizer,
@@ -21,6 +22,9 @@ from transformers import (
 from transformers.trainer_utils import get_last_checkpoint
 
 set_seed(42)
+
+# Check runtime versions (Colab uses transformers 5.x, which removed TrainingArguments.group_by_length)
+print(f"--- Versions | torch: {torch.__version__} | transformers: {transformers.__version__} ---")
 
 INIT_MODEL_PATH = "/content/drive/MyDrive/data/models/base-model"
 TRAIN_FILE = "/content/drive/MyDrive/data/mlm_dataset.parquet"
@@ -102,7 +106,6 @@ training_args = TrainingArguments(
         "use_reentrant": False
     },  # Required with frozen inputs
     optim="adamw_torch_fused",
-    group_by_length=True,
     learning_rate=5e-4,
     lr_scheduler_type="cosine",
     warmup_steps=1000,
