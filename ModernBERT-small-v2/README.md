@@ -17,6 +17,14 @@ ModernBERT-small-v2 is a high-efficiency, 384-dimensional embedding model built 
 
 ---
 
+## 📚 Training Roadmap & Technical Proposals
+
+*   **[TRAINING_ROADMAP.md](./TRAINING_ROADMAP.md)** — End-to-end stage-by-stage training playbook and single-A100 engineering principles.
+*   **[INIT_AND_MLM_PRETRAINING_PROPOSAL.md](./INIT_AND_MLM_PRETRAINING_PROPOSAL.md)** — Deep-dive technical proposal and math for Stage 1 (GUIDE frequency-weighted SVD + Layer 0 projection), Stage 2A (frozen-embedding MLM warmup), and Stage 2B (unfrozen MLM co-adaptation).
+*   **[MINILMV2_DISTILLATION_PROPOSAL.md](./MINILMV2_DISTILLATION_PROPOSAL.md)** — Lead ML Engineer proposal for Stage 3 (post-RoPE MiniLMv2 self-attention relation distillation from `gte-modernbert-base` layer 18 into the student's final layer).
+
+---
+
 ## 🚀 The Training Pipeline
 
 The creation of `ModernBERT-small-v2` follows a "Distill-then-Specialize" philosophy across four distinct phases:
