@@ -227,7 +227,7 @@ def main():
 
     # Pack text into exact MAX_LENGTH chunks so there is zero padding waste
     # and ModernBERT keeps 3D (batch, seq_len, hidden) tensors in Wqkv hooks.
-    raw_ds = load_dataset("parquet", data_files={"train": TRAIN_FILE})["train"]
+    raw_ds = load_dataset("parquet", data_files={"train": TRAIN_FILE})["train"].select(range(1000))
     tokenized = raw_ds.map(
         pack_tokenize_fn,
         batched=True,
