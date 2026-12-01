@@ -1,9 +1,9 @@
 """
-Phase 1A: MLM Pre-training at 1,024-token context length.
+Phase 1A: MLM Pre-training at 2,048-token context length.
 
 Trains the GUIDE-initialized student (./models/base-model) on the dataset
 with frozen tok_embeddings and saves the checkpoint to ./modernbert-small-mlm/final.
-If downstream chunks exceed 1,024 tokens, optionally run pre_train_phase1b_optional.py
+If downstream chunks exceed 2,048 tokens, optionally run pre_train_phase1b_optional.py
 after this script completes.
 """
 
@@ -16,6 +16,7 @@ from transformers import (
     AutoModelForMaskedLM,
     DataCollatorForLanguageModeling,
     Trainer,
+    TrainerCallback,
     TrainingArguments,
     set_seed,
 )
@@ -79,7 +80,7 @@ def tokenize_function(examples):
     return tokenizer(
         examples["text"],
         truncation=True,
-        max_length=1024,
+        max_length=2048,
         return_special_tokens_mask=True,
         return_token_type_ids=False,
     )
@@ -110,6 +111,8 @@ training_args = TrainingArguments(
     lr_scheduler_type="cosine",
     warmup_steps=1000,
     weight_decay=0.01,
+    log_level="info",
+    logging_first_step=True,
     logging_steps=50,
     eval_strategy="steps",
     eval_steps=2500,
@@ -121,12 +124,21 @@ training_args = TrainingArguments(
     dataloader_num_workers=N_CORES,
 )
 
+class PlainTextLogCallback(TrainerCallback):
+    """Print flushed plain-text logs so Colab displays progress reliably."""
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if state.is_world_process_zero and logs:
+            print(f"Step {state.global_step} | {logs}", flush=True)
+
+
 trainer = Trainer(
     model=model,
     args=training_args,
     train_dataset=tokenized_datasets["train"],
     eval_dataset=tokenized_datasets["test"],
     data_collator=data_collator,
+    callbacks=[PlainTextLogCallback()],
 )
 
 # 5. EXECUTION

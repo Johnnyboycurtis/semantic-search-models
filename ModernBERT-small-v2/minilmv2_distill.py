@@ -17,17 +17,17 @@ from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warm
 
 # --- Configuration ---
 TEACHER_ID = "Alibaba-NLP/gte-modernbert-base"
-STUDENT_PATH = "/content/drive/MyDrive/data/models/mlm-model-1b/checkpoint-10000"
+STUDENT_PATH = "/content/drive/MyDrive/data/models/mlm-model-unfrozen/final/"
 TRAIN_FILE = "/content/drive/MyDrive/data/mlm_dataset.parquet"
 OUTPUT_DIR = "/content/drive/MyDrive/data/models/minilmv2-student"
 
 TEACHER_LAYER_IDX = 17  # Upper-middle layer (~80% depth of 22-layer teacher, 0-indexed)
 RELATION_HEADS = 48     # Decouples 12-head teacher from 6-head student
-MAX_LENGTH = 512
-BATCH_SIZE = 32
-GRAD_ACCUM_STEPS = 4    # Effective batch size = 128
+MAX_LENGTH = 2048
+BATCH_SIZE = 4
+GRAD_ACCUM_STEPS = 4    # Effective batch size = 16 (32,768 tokens/step)
 LEARNING_RATE = 3e-4
-NUM_STEPS = 20000
+NUM_STEPS = 20000       # Optimizer steps
 WARMUP_STEPS = 1000
 LOG_EVERY = 100
 SAVE_EVERY = 2500
@@ -75,8 +75,8 @@ def compute_self_attention_relations(
 
     def to_relation_probs(x: torch.Tensor) -> torch.Tensor:
         # Shape: batch size, relation heads, sequence length, relation head dimension
-        x = x.view(batch_size, seq_len, num_relation_heads, rel_head_dim).transpose(1, 2)
-        # Scaled dot-product relation scores: batch, relation heads, seq_len, seq_len
+        x = x.view(batch_size, seq_len, num_relation_heads, rel_head_dim).transpose(1, 2).float()
+        # Scaled dot-product relation scores in fp32: batch, relation heads, seq_len, seq_len
         scores = torch.matmul(x, x.transpose(-1, -2)) / math.sqrt(rel_head_dim)
 
         # Mask out any padding positions so pad tokens never receive attention mass
@@ -115,7 +115,7 @@ def main():
 
     print(f"Loading teacher: {TEACHER_ID}")
     teacher = AutoModel.from_pretrained(
-        TEACHER_ID, torch_dtype=torch.bfloat16, attn_implementation="sdpa"
+        TEACHER_ID, dtype=torch.bfloat16, attn_implementation="sdpa"
     ).to(device)
     teacher.eval()
     for param in teacher.parameters():
@@ -123,7 +123,7 @@ def main():
 
     print(f"Loading student: {STUDENT_PATH}")
     student = AutoModel.from_pretrained(
-        STUDENT_PATH, torch_dtype=torch.bfloat16, attn_implementation="sdpa"
+        STUDENT_PATH, dtype=torch.bfloat16, attn_implementation="sdpa"
     ).to(device)
     student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     student.train()
@@ -148,26 +148,39 @@ def main():
 
     tokenized = raw_ds.map(pack_tokenize_fn, batched=True, remove_columns=raw_ds.column_names, num_proc=8)
     tokenized.set_format(type="torch", columns=["input_ids", "attention_mask"])
-    loader = DataLoader(tokenized, batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
+    loader = DataLoader(
+        tokenized,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        drop_last=True,
+        pin_memory=True,
+        num_workers=4,
+    )
 
     teacher_hook = QKVHook(teacher.layers[TEACHER_LAYER_IDX].attn.Wqkv)
     student_hook = QKVHook(student.layers[-1].attn.Wqkv)
 
     optimizer = torch.optim.AdamW(
-        student.parameters(), lr=LEARNING_RATE, betas=(0.9, 0.98), weight_decay=0.01
+        student.parameters(),
+        lr=LEARNING_RATE,
+        betas=(0.9, 0.98),
+        weight_decay=0.01,
+        fused=torch.cuda.is_available(),
     )
     scheduler = get_cosine_schedule_with_warmup(
         optimizer, num_warmup_steps=WARMUP_STEPS, num_training_steps=NUM_STEPS
     )
 
-    step = 0
+    micro_step = 0
+    opt_step = 0
+    accum_loss = 0.0
     optimizer.zero_grad()
 
-    print("Starting MiniLMv2 relation distillation...")
-    while step < NUM_STEPS:
+    print("Starting MiniLMv2 relation distillation...", flush=True)
+    while opt_step < NUM_STEPS:
         for batch in loader:
-            input_ids = batch["input_ids"].to(device)
-            attention_mask = batch["attention_mask"].to(device)
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
 
             with torch.no_grad():
                 teacher(input_ids=input_ids, attention_mask=attention_mask)
@@ -183,24 +196,32 @@ def main():
             loss = minilmv2_relation_loss(t_rels, s_rels, attention_mask) / GRAD_ACCUM_STEPS
             loss.backward()
 
-            if (step + 1) % GRAD_ACCUM_STEPS == 0:
+            micro_step += 1
+            accum_loss += loss.item()
+
+            if micro_step % GRAD_ACCUM_STEPS == 0:
                 torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
+                opt_step += 1
 
-            step += 1
-            if step % LOG_EVERY == 0:
-                print(f"Step {step}/{NUM_STEPS} | Relation KL Loss: {loss.item() * GRAD_ACCUM_STEPS:.4f}")
+                if opt_step % LOG_EVERY == 0 or opt_step == 1:
+                    lr = scheduler.get_last_lr()[0]
+                    print(
+                        f"Step {opt_step}/{NUM_STEPS} | Relation KL Loss: {accum_loss:.4f} | LR: {lr:.2e}",
+                        flush=True,
+                    )
+                accum_loss = 0.0
 
-            if step % SAVE_EVERY == 0:
-                ckpt_dir = f"{OUTPUT_DIR}/checkpoint-{step}"
-                student.save_pretrained(ckpt_dir)
-                tokenizer.save_pretrained(ckpt_dir)
-                print(f"Saved checkpoint to {ckpt_dir}")
+                if opt_step % SAVE_EVERY == 0:
+                    ckpt_dir = f"{OUTPUT_DIR}/checkpoint-{opt_step}"
+                    student.save_pretrained(ckpt_dir)
+                    tokenizer.save_pretrained(ckpt_dir)
+                    print(f"Saved checkpoint to {ckpt_dir}", flush=True)
 
-            if step >= NUM_STEPS:
-                break
+                if opt_step >= NUM_STEPS:
+                    break
 
     teacher_hook.remove()
     student_hook.remove()
