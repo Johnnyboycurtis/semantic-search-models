@@ -20,7 +20,7 @@ Every stage below has one specific job, and each design choice is explained so a
 
 ## Stage 2: Two-Phase MLM Warmup (Completed)
 
-- **Scripts:** `ModernBERT-small-v2/mlm/pre_train.py` (frozen `tok_embeddings`, `lr=5e-4`) followed by `ModernBERT-small-v2/mlm/pre_train_unfrozen.py` (all weights unfrozen, `lr=1e-4`), plus `ModernBERT-small-v2/mlm/pre_train_phase1b_optional.py` if longer context is needed
+- **Scripts:** `ModernBERT-small-v2/mlm/pre_train.py` (frozen `tok_embeddings`, `lr=5e-4`) followed by `ModernBERT-small-v2/mlm/pre_train_unfrozen.py` (all weights unfrozen, `lr=1e-4`)
 - **Input Checkpoint:** `ModernBERT-small-v2/mlm/models/base-model`
 - **Why We Run a Two-Phase Warmup:** Because Stage 1 only projected Layer zero and left Layers one through eleven randomly initialized, Stage 2A runs one epoch at thirty percent masking and two-thousand-forty-eight-token context with `tok_embeddings` frozen and an untied warm-started `decoder.weight` to wake up Layers one through eleven without scrambling the SVD token vectors. Stage 2B then runs one unfrozen epoch at a five-times lower learning rate (`1e-4`) so `tok_embeddings`, Layer zero, and Layers one through eleven co-adapt smoothly.
 
