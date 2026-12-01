@@ -47,6 +47,27 @@ class QKVHook:
         self.handle.remove()
 
 
+def _to_relation_probs(
+    x: torch.Tensor,
+    num_relation_heads: int,
+    attention_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Reshape Q/K/V into relation heads and return masked scaled dot-product probabilities."""
+    batch_size, seq_len, hidden_dim = x.shape
+    rel_head_dim = hidden_dim // num_relation_heads
+
+    # Shape: batch size, relation heads, sequence length, relation head dimension
+    x = x.view(batch_size, seq_len, num_relation_heads, rel_head_dim).transpose(1, 2).float()
+    # Scaled dot-product relation scores in fp32: batch, relation heads, seq_len, seq_len
+    scores = torch.matmul(x, x.transpose(-1, -2)) / math.sqrt(rel_head_dim)
+
+    # Mask out any padding positions so pad tokens never receive attention mass
+    # Shape: batch size, 1, 1, sequence length
+    key_mask = attention_mask.unsqueeze(1).unsqueeze(2).bool()
+    scores = scores.masked_fill(~key_mask, torch.finfo(scores.dtype).min)
+    return F.softmax(scores, dim=-1)
+
+
 def compute_self_attention_relations(
     qkv: torch.Tensor,
     num_relation_heads: int,
@@ -58,34 +79,22 @@ def compute_self_attention_relations(
     """
     # Handle both padded (batch, seq_len, 3 * hidden) and unpadded (tokens, 3 * hidden)
     if qkv.dim() == 2:
-        batch_size = attention_mask.shape[0]
-        seq_len = attention_mask.shape[1]
         raise ValueError(
             "Received unpadded 2D QKV tensor; pass sequences without padding "
             "or pack chunks to MAX_LENGTH so attention_mask is all ones."
         )
 
     # Shape: batch size, sequence length, three times hidden dimension
-    batch_size, seq_len, three_hidden = qkv.shape
-    hidden_dim = three_hidden // 3
-    rel_head_dim = hidden_dim // num_relation_heads
+    hidden_dim = qkv.shape[-1] // 3
 
     # Split into Q, K, V; each has shape: batch size, sequence length, hidden dimension
     q, k, v = qkv.split(hidden_dim, dim=-1)
 
-    def to_relation_probs(x: torch.Tensor) -> torch.Tensor:
-        # Shape: batch size, relation heads, sequence length, relation head dimension
-        x = x.view(batch_size, seq_len, num_relation_heads, rel_head_dim).transpose(1, 2).float()
-        # Scaled dot-product relation scores in fp32: batch, relation heads, seq_len, seq_len
-        scores = torch.matmul(x, x.transpose(-1, -2)) / math.sqrt(rel_head_dim)
-
-        # Mask out any padding positions so pad tokens never receive attention mass
-        # Shape: batch size, 1, 1, sequence length
-        key_mask = attention_mask.unsqueeze(1).unsqueeze(2).bool()
-        scores = scores.masked_fill(~key_mask, torch.finfo(scores.dtype).min)
-        return F.softmax(scores, dim=-1)
-
-    return to_relation_probs(q), to_relation_probs(k), to_relation_probs(v)
+    return (
+        _to_relation_probs(q, num_relation_heads, attention_mask),
+        _to_relation_probs(k, num_relation_heads, attention_mask),
+        _to_relation_probs(v, num_relation_heads, attention_mask),
+    )
 
 
 def minilmv2_relation_loss(
@@ -108,6 +117,18 @@ def minilmv2_relation_loss(
         total_kl = total_kl + kl / (num_rel_heads * num_valid_tokens)
 
     return total_kl / 3.0
+
+
+def pack_tokenize_fn(batch: dict, tokenizer, max_length: int) -> dict:
+    """Tokenize and concatenate text into exact max_length chunks with zero padding."""
+    tokenized_batch = tokenizer(batch["text"], truncation=False, return_token_type_ids=False)
+    all_ids = [tok for ids in tokenized_batch["input_ids"] for tok in ids]
+    total_len = (len(all_ids) // max_length) * max_length
+    chunks = [all_ids[i : i + max_length] for i in range(0, total_len, max_length)]
+    return {
+        "input_ids": chunks,
+        "attention_mask": [[1] * max_length for _ in chunks],
+    }
 
 
 def main():
@@ -135,18 +156,13 @@ def main():
     # Pack text into exact MAX_LENGTH chunks so there is zero padding waste
     # and ModernBERT keeps 3D (batch, seq_len, hidden) tensors in Wqkv hooks.
     raw_ds = load_dataset("parquet", data_files={"train": TRAIN_FILE})["train"]
-
-    def pack_tokenize_fn(batch):
-        tokenized_batch = tokenizer(batch["text"], truncation=False, return_token_type_ids=False)
-        all_ids = [tok for ids in tokenized_batch["input_ids"] for tok in ids]
-        total_len = (len(all_ids) // MAX_LENGTH) * MAX_LENGTH
-        chunks = [all_ids[i : i + MAX_LENGTH] for i in range(0, total_len, MAX_LENGTH)]
-        return {
-            "input_ids": chunks,
-            "attention_mask": [[1] * MAX_LENGTH for _ in chunks],
-        }
-
-    tokenized = raw_ds.map(pack_tokenize_fn, batched=True, remove_columns=raw_ds.column_names, num_proc=8)
+    tokenized = raw_ds.map(
+        pack_tokenize_fn,
+        batched=True,
+        fn_kwargs={"tokenizer": tokenizer, "max_length": MAX_LENGTH},
+        remove_columns=raw_ds.column_names,
+        num_proc=8,
+    )
     tokenized.set_format(type="torch", columns=["input_ids", "attention_mask"])
     loader = DataLoader(
         tokenized,
