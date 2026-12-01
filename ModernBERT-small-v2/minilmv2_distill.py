@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from datasets import load_dataset
 from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup
+from transformers.models.modernbert.modeling_modernbert import apply_rotary_pos_emb
 
 # --- Configuration ---
 TEACHER_ID = "Alibaba-NLP/gte-modernbert-base"
@@ -21,7 +22,7 @@ STUDENT_PATH = "/content/drive/MyDrive/data/models/mlm-model-unfrozen/final/"
 TRAIN_FILE = "/content/drive/MyDrive/data/mlm_dataset.parquet"
 OUTPUT_DIR = "/content/drive/MyDrive/data/models/minilmv2-student"
 
-TEACHER_LAYER_IDX = 17  # Upper-middle layer (~80% depth of 22-layer teacher, 0-indexed)
+TEACHER_LAYER_IDX = 18  # Upper-middle global layer (~86% depth of 22-layer teacher, 0-indexed)
 RELATION_HEADS = 48     # Decouples 12-head teacher from 6-head student
 MAX_LENGTH = 2048
 BATCH_SIZE = 4
@@ -29,28 +30,46 @@ GRAD_ACCUM_STEPS = 4    # Effective batch size = 16 (32,768 tokens/step)
 LEARNING_RATE = 3e-4
 NUM_STEPS = 20000       # Optimizer steps
 WARMUP_STEPS = 1000
+VAL_CHUNKS = 256
+VAL_EVERY = 500
 LOG_EVERY = 100
 SAVE_EVERY = 2500
 
 
 class QKVHook:
-    """Captures the fused Wqkv output tensor from a ModernBERT attention layer."""
+    """Captures the fused Wqkv output and layer position_embeddings from ModernBERT attention."""
 
-    def __init__(self, module: nn.Module):
+    def __init__(self, attn_module: nn.Module):
         self.qkv = None
-        self.handle = module.register_forward_hook(self._hook)
+        self.position_embeddings = None
+        self.head_dim = attn_module.head_dim
+        self._pre_handle = attn_module.register_forward_pre_hook(self._pre_hook, with_kwargs=True)
+        self._qkv_handle = attn_module.Wqkv.register_forward_hook(self._qkv_hook)
 
-    def _hook(self, _module, _inputs, output):
+    def _pre_hook(self, _module, args, kwargs):
+        if "position_embeddings" in kwargs and kwargs["position_embeddings"] is not None:
+            self.position_embeddings = kwargs["position_embeddings"]
+        elif len(args) > 1:
+            self.position_embeddings = args[1]
+
+    def _qkv_hook(self, _module, _inputs, output):
         self.qkv = output
 
+    def clear(self):
+        self.qkv = None
+        self.position_embeddings = None
+
     def remove(self):
-        self.handle.remove()
+        self.clear()
+        self._pre_handle.remove()
+        self._qkv_handle.remove()
 
 
 def _to_relation_probs(
     x: torch.Tensor,
     num_relation_heads: int,
     attention_mask: torch.Tensor,
+    return_log_probs: bool = False,
 ) -> torch.Tensor:
     """Reshape Q/K/V into relation heads and return masked scaled dot-product probabilities."""
     batch_size, seq_len, hidden_dim = x.shape
@@ -65,17 +84,20 @@ def _to_relation_probs(
     # Shape: batch size, 1, 1, sequence length
     key_mask = attention_mask.unsqueeze(1).unsqueeze(2).bool()
     scores = scores.masked_fill(~key_mask, torch.finfo(scores.dtype).min)
-    return F.softmax(scores, dim=-1)
+    return F.log_softmax(scores, dim=-1) if return_log_probs else F.softmax(scores, dim=-1)
 
 
 def compute_self_attention_relations(
     qkv: torch.Tensor,
     num_relation_heads: int,
     attention_mask: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    head_dim: int = 64,
+    return_log_probs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Split fused Wqkv output into Q, K, V, reshape into relation heads,
-    and return scaled dot-product relation probabilities for Q-Q, K-K, and V-V.
+    Split fused Wqkv output into Q, K, V, apply RoPE to Q/K before re-splitting
+    into relation heads, and return scaled dot-product relation distributions.
     """
     # Handle both padded (batch, seq_len, 3 * hidden) and unpadded (tokens, 3 * hidden)
     if qkv.dim() == 2:
@@ -83,23 +105,32 @@ def compute_self_attention_relations(
             "Received unpadded 2D QKV tensor; pass sequences without padding "
             "or pack chunks to MAX_LENGTH so attention_mask is all ones."
         )
+    assert position_embeddings is not None, "Expected position_embeddings from attention pre-hook."
 
-    # Shape: batch size, sequence length, three times hidden dimension
-    hidden_dim = qkv.shape[-1] // 3
+    batch_size, seq_len, three_hidden = qkv.shape
+    hidden_dim = three_hidden // 3
 
-    # Split into Q, K, V; each has shape: batch size, sequence length, hidden dimension
-    q, k, v = qkv.split(hidden_dim, dim=-1)
+    num_attn_heads = hidden_dim // head_dim
+    qkv_heads = qkv.view(batch_size, seq_len, 3, num_attn_heads, head_dim)
+    q_h, k_h, v_h = qkv_heads.unbind(dim=2)
+    q_h = q_h.transpose(1, 2)
+    k_h = k_h.transpose(1, 2)
+    cos, sin = position_embeddings
+    q_h, k_h = apply_rotary_pos_emb(q_h, k_h, cos, sin, unsqueeze_dim=1)
+    q = q_h.transpose(1, 2).reshape(batch_size, seq_len, hidden_dim)
+    k = k_h.transpose(1, 2).reshape(batch_size, seq_len, hidden_dim)
+    v = v_h.reshape(batch_size, seq_len, hidden_dim)
 
     return (
-        _to_relation_probs(q, num_relation_heads, attention_mask),
-        _to_relation_probs(k, num_relation_heads, attention_mask),
-        _to_relation_probs(v, num_relation_heads, attention_mask),
+        _to_relation_probs(q, num_relation_heads, attention_mask, return_log_probs),
+        _to_relation_probs(k, num_relation_heads, attention_mask, return_log_probs),
+        _to_relation_probs(v, num_relation_heads, attention_mask, return_log_probs),
     )
 
 
 def minilmv2_relation_loss(
     t_rels: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    s_rels: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    s_log_rels: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     attention_mask: torch.Tensor,
 ) -> torch.Tensor:
     """Compute average KL-divergence across Q-Q, K-K, and V-V relations over valid tokens."""
@@ -109,9 +140,9 @@ def minilmv2_relation_loss(
     num_rel_heads = t_rels[0].shape[1]
 
     total_kl = 0.0
-    for t_prob, s_prob in zip(t_rels, s_rels):
-        # KL(teacher || student) per token position
-        kl = t_prob * (torch.log(t_prob.clamp(min=1e-9)) - torch.log(s_prob.clamp(min=1e-9)))
+    for t_prob, s_log_prob in zip(t_rels, s_log_rels):
+        # F.kl_div expects log-probabilities as input and probabilities as target
+        kl = F.kl_div(s_log_prob, t_prob, reduction="none")
         # Sum over key dimension, mask out padded query positions, average over heads and tokens
         kl = (kl.sum(dim=-1, keepdim=True) * valid_query_mask).sum()
         total_kl = total_kl + kl / (num_rel_heads * num_valid_tokens)
@@ -129,6 +160,47 @@ def pack_tokenize_fn(batch: dict, tokenizer, max_length: int) -> dict:
         "input_ids": chunks,
         "attention_mask": [[1] * max_length for _ in chunks],
     }
+
+
+def evaluate_val_loss(
+    teacher: nn.Module,
+    student: nn.Module,
+    teacher_hook: QKVHook,
+    student_hook: QKVHook,
+    val_loader: DataLoader,
+    device: torch.device,
+) -> float:
+    """Compute average MiniLMv2 relation KL loss on the held-out validation chunks."""
+    student.eval()
+    total_loss = 0.0
+    num_batches = 0
+    with torch.no_grad():
+        for batch in val_loader:
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            teacher(input_ids=input_ids, attention_mask=attention_mask)
+            t_rels = compute_self_attention_relations(
+                teacher_hook.qkv,
+                RELATION_HEADS,
+                attention_mask,
+                teacher_hook.position_embeddings,
+                teacher_hook.head_dim,
+            )
+            student(input_ids=input_ids, attention_mask=attention_mask)
+            s_rels = compute_self_attention_relations(
+                student_hook.qkv,
+                RELATION_HEADS,
+                attention_mask,
+                student_hook.position_embeddings,
+                student_hook.head_dim,
+                return_log_probs=True,
+            )
+            total_loss += minilmv2_relation_loss(t_rels, s_rels, attention_mask).item()
+            teacher_hook.clear()
+            student_hook.clear()
+            num_batches += 1
+    student.train()
+    return total_loss / max(1, num_batches)
 
 
 def main():
@@ -164,17 +236,27 @@ def main():
         num_proc=8,
     )
     tokenized.set_format(type="torch", columns=["input_ids", "attention_mask"])
+    val_size = min(VAL_CHUNKS, max(1, len(tokenized) // 10))
+    splits = tokenized.train_test_split(test_size=val_size, seed=42)
     loader = DataLoader(
-        tokenized,
+        splits["train"],
         batch_size=BATCH_SIZE,
         shuffle=True,
         drop_last=True,
         pin_memory=True,
         num_workers=4,
     )
+    val_loader = DataLoader(
+        splits["test"],
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        drop_last=False,
+        pin_memory=True,
+        num_workers=4,
+    )
 
-    teacher_hook = QKVHook(teacher.layers[TEACHER_LAYER_IDX].attn.Wqkv)
-    student_hook = QKVHook(student.layers[-1].attn.Wqkv)
+    teacher_hook = QKVHook(teacher.layers[TEACHER_LAYER_IDX].attn)
+    student_hook = QKVHook(student.layers[-1].attn)
 
     optimizer = torch.optim.AdamW(
         student.parameters(),
@@ -201,16 +283,27 @@ def main():
             with torch.no_grad():
                 teacher(input_ids=input_ids, attention_mask=attention_mask)
                 t_rels = compute_self_attention_relations(
-                    teacher_hook.qkv, RELATION_HEADS, attention_mask
+                    teacher_hook.qkv,
+                    RELATION_HEADS,
+                    attention_mask,
+                    teacher_hook.position_embeddings,
+                    teacher_hook.head_dim,
                 )
 
             student(input_ids=input_ids, attention_mask=attention_mask)
             s_rels = compute_self_attention_relations(
-                student_hook.qkv, RELATION_HEADS, attention_mask
+                student_hook.qkv,
+                RELATION_HEADS,
+                attention_mask,
+                student_hook.position_embeddings,
+                student_hook.head_dim,
+                return_log_probs=True,
             )
 
             loss = minilmv2_relation_loss(t_rels, s_rels, attention_mask) / GRAD_ACCUM_STEPS
             loss.backward()
+            teacher_hook.clear()
+            student_hook.clear()
 
             micro_step += 1
             accum_loss += loss.item()
@@ -230,6 +323,15 @@ def main():
                     )
                 accum_loss = 0.0
 
+                if opt_step % VAL_EVERY == 0:
+                    val_loss = evaluate_val_loss(
+                        teacher, student, teacher_hook, student_hook, val_loader, device
+                    )
+                    print(
+                        f"Step {opt_step}/{NUM_STEPS} | Val Relation KL Loss: {val_loss:.4f}",
+                        flush=True,
+                    )
+
                 if opt_step % SAVE_EVERY == 0:
                     ckpt_dir = f"{OUTPUT_DIR}/checkpoint-{opt_step}"
                     student.save_pretrained(ckpt_dir)
@@ -241,6 +343,9 @@ def main():
 
     teacher_hook.remove()
     student_hook.remove()
+    del teacher
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     student.save_pretrained(f"{OUTPUT_DIR}/final")
     tokenizer.save_pretrained(f"{OUTPUT_DIR}/final")
     print(f"Finished! Final model saved to {OUTPUT_DIR}/final")
