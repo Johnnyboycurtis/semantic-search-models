@@ -29,9 +29,14 @@ Every stage below has one specific job, and each design choice is explained so a
 ## Stage 3: MiniLMv2 Relation Distillation
 
 - **Script:** `ModernBERT-small-v2/minilmv2_distill.py`
-- **Input Checkpoint:** Output checkpoint from Stage 2 (`mlm-model/final`), with **all student weights unfrozen** (including `tok_embeddings` and Layer zero so the full network can co-adapt).
+- **Input Checkpoint:** Output checkpoint from Stage 2 (`mlm-model-unfrozen/final`), with **all student weights unfrozen** (including `tok_embeddings` and Layer zero so the full network can co-adapt).
 - **Output Checkpoint:** `./minilmv2-student/final`
-- **What It Teaches the Model (Internal Engine):** Instead of looking at final sentence vectors, MiniLMv2 works inside the Transformer on raw, unlabeled text (five-hundred-twelve-token packed chunks). It teaches your student's final layer (layer eleven) to mimic the Query-Query, Key-Key, and Value-Value attention relations of teacher layer seventeen using forty-eight relation heads.
+- **What It Teaches the Model (Internal Engine):** Instead of looking at final sentence vectors, MiniLMv2 works inside the Transformer on raw, unlabeled text packed into exact two-thousand-forty-eight-token chunks (`MAX_LENGTH = 2048`, all-ones attention mask so ModernBERT keeps `Wqkv` hooks three-dimensional with zero padding waste). It teaches your student's final layer (layer eleven) to mimic the Query-Query, Key-Key, and Value-Value attention relations of teacher layer seventeen using forty-eight relation heads.
+- **How the Pipeline Works:**
+  - **Hooking `Wqkv`:** `QKVHook` captures the fused `Wqkv` projection from frozen `teacher.layers[17]` (roughly eighty percent depth) and trainable `student.layers[-1]`, then splits it into `Q`, `K`, and `V`.
+  - **Forty-Eight Relation Heads (`float32`):** `_to_relation_probs` reshapes `Q`, `K`, and `V` into forty-eight relation heads (sixteen dimensions per head for the seven-hundred-sixty-eight-dim teacher, eight for the three-hundred-eighty-four-dim student), casts to `float32`, and computes scaled dot-product softmax probability maps across the sequence. Because these maps are sequence-length by sequence-length, the student learns directly from the wider teacher with no projection layer.
+  - **Relation KL-Divergence Loss:** `minilmv2_relation_loss` averages KL-divergence from teacher to student across Query-Query, Key-Key, and Value-Value, valid tokens, and all forty-eight relation heads.
+  - **Optimization:** Runs `AdamW` (`lr=3e-4`, `betas=(0.9, 0.98)`, `fused=True`) with gradient clipping at `1.0` and a cosine schedule over twenty thousand optimizer steps (one thousand warmup steps).
 - **Why It Matters:** It transfers *how the teacher reads and connects tokens* directly into your six-head student without needing matching head counts.
 
 ---
