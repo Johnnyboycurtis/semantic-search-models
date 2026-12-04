@@ -184,3 +184,27 @@ This is the final "finishing school" for the model. We move away from predicting
 *   **Convergence:** Because the student was already well-initialized (GUIDE) and pre-trained (MLM), it converges to the teacher's performance very quickly.
 
 **The Final Result:** `ModernBERT-small-v2`—a model that has the "brain" of a 12-layer transformer, the "efficiency" of a 384-dim vector, and the "retrieval accuracy" distilled from the SOTA GTE family.
+
+---
+
+## MTEB Retrieval Benchmark (`run_mteb_benchmark.py`)
+
+Evaluated with `mteb==2.27.36` (`batch_size=128`) across four BEIR retrieval tasks covering distinct query-to-document length regimes: `ArguAna` (paragraph-to-paragraph), `SciFact` (claim-to-abstract), `NFCorpus` (keyword-to-passage), and `FiQA2018` (financial QA retrieval).
+
+```bash
+python run_mteb_benchmark.py johnnyboycurtis/ModernBERT-small-v2
+python run_mteb_benchmark.py sentence-transformers/all-MiniLM-L6-v2
+```
+
+| Dataset | Model | nDCG@10 | Recall@10 | MRR@10 | MAP@10 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **ArguAna** | `ModernBERT-small-v2` | **0.5067** | 0.7895 | **0.4184** | **0.4184** |
+| | `all-MiniLM-L6-v2` | 0.5017 | **0.7909** | 0.4117 | 0.4117 |
+| **SciFact** | `ModernBERT-small-v2` | 0.5595 | 0.6951 | 0.5230 | 0.5110 |
+| | `all-MiniLM-L6-v2` | **0.6451** | **0.7833** | **0.6047** | **0.5959** |
+| **NFCorpus** | `ModernBERT-small-v2` | 0.2150 | 0.0878 | 0.3905 | 0.0641 |
+| | `all-MiniLM-L6-v2` | **0.3159** | **0.1550** | **0.5040** | **0.1105** |
+| **FiQA2018** | `ModernBERT-small-v2` | 0.1908 | 0.2490 | 0.2339 | 0.1381 |
+| | `all-MiniLM-L6-v2` | **0.3687** | **0.4413** | **0.4451** | **0.2914** |
+| **Macro Avg** | `ModernBERT-small-v2` | 0.3680 | 0.4553 | 0.3914 | 0.2829 |
+| | `all-MiniLM-L6-v2` | **0.4578** | **0.5426** | **0.4914** | **0.3524** |
