@@ -8,26 +8,26 @@ All student weights remain unfrozen.
 """
 
 import math
-import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
-from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
 from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup
 from transformers.models.modernbert.modeling_modernbert import apply_rotary_pos_emb
 
+from minilmv2_dataset import load_or_build_dataset
+
 # --- Configuration ---
 TEACHER_ID = "Alibaba-NLP/gte-modernbert-base"
-STUDENT_PATH = "/content/drive/MyDrive/data/models/mlm-model-unfrozen/final/"
-TRAIN_FILE = "/content/drive/MyDrive/data/mlm_dataset.parquet"
+STUDENT_PATH = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/models" #"/content/drive/MyDrive/data/models/mlm-model-unfrozen/final/"
+TRAIN_FILE = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/data/mlm_dataset.parquet" # "/content/drive/MyDrive/data/mlm_dataset.parquet"
 EXTRA_CSV_FILE = "/home/jonathan/Projects/semantic-search-models/data/gemma4_knowledge.csv"
-OUTPUT_DIR = "/content/drive/MyDrive/data/models/minilmv2-student"
+OUTPUT_DIR = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/minilmv2-student" #"/content/drive/MyDrive/data/models/minilmv2-student"
 
 TEACHER_LAYER_IDX = 18  # Upper-middle global layer (~86% depth of 22-layer teacher, 0-indexed)
 RELATION_HEADS = 48     # Decouples 12-head teacher from 6-head student
 MAX_LENGTH = 2048
-DATASET_CACHE_DIR = f"/content/drive/MyDrive/data/minilmv2_packed_{MAX_LENGTH}_with_gemma4"
+DATASET_CACHE_DIR = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/data/packed_with_gemma4" # f"/content/drive/MyDrive/data/minilmv2_packed_{MAX_LENGTH}_with_gemma4"
 BATCH_SIZE = 4
 GRAD_ACCUM_STEPS = 4    # Effective batch size = 16 (32,768 tokens/step)
 LEARNING_RATE = 3e-4
@@ -151,63 +151,6 @@ def minilmv2_relation_loss(
         total_kl = total_kl + kl / (num_rel_heads * num_valid_tokens)
 
     return total_kl / 3.0
-
-
-def pack_tokenize_fn(batch: dict, tokenizer, max_length: int) -> dict:
-    """Tokenize and concatenate text into exact max_length chunks with zero padding."""
-    texts = [t for t in batch["text"] if isinstance(t, str) and t]
-    if not texts:
-        return {"input_ids": [], "attention_mask": []}
-    tokenized_batch = tokenizer(texts, truncation=False, return_token_type_ids=False)
-    all_ids = [tok for ids in tokenized_batch["input_ids"] for tok in ids]
-    total_len = (len(all_ids) // max_length) * max_length
-    chunks = [all_ids[i : i + max_length] for i in range(0, total_len, max_length)]
-    return {
-        "input_ids": chunks,
-        "attention_mask": [[1] * max_length for _ in chunks],
-    }
-
-
-def load_or_build_dataset(
-    train_file: str,
-    tokenizer,
-    max_length: int,
-    cache_dir: str,
-    extra_csv_file: str | None = None,
-) -> Dataset:
-    """Load the packed tokenized dataset from disk if cached, otherwise build and cache it."""
-    if os.path.exists(os.path.join(cache_dir, "dataset_info.json")):
-        print(f"Loading cached dataset from {cache_dir}", flush=True)
-        tokenized = load_from_disk(cache_dir)
-    else:
-        print(f"Building and caching dataset to {cache_dir}...", flush=True)
-        raw_ds = load_dataset("parquet", data_files={"train": train_file})["train"].select(range(1000))
-        datasets_to_merge = [raw_ds.select_columns(["text"])]
-
-        if extra_csv_file:
-            print(f"Attaching extra CSV dataset from {extra_csv_file}...", flush=True)
-            extra_ds = load_dataset("csv", data_files={"train": extra_csv_file})["train"]
-            datasets_to_merge.append(extra_ds.select_columns(["text"]))
-
-        combined_ds = (
-            concatenate_datasets(datasets_to_merge)
-            if len(datasets_to_merge) > 1
-            else datasets_to_merge[0]
-        )
-        tokenized = combined_ds.map(
-            pack_tokenize_fn,
-            batched=True,
-            fn_kwargs={"tokenizer": tokenizer, "max_length": max_length},
-            remove_columns=combined_ds.column_names,
-            num_proc=8,
-        )
-        parent_dir = os.path.dirname(cache_dir)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        tokenized.save_to_disk(cache_dir)
-
-    tokenized.set_format(type="torch", columns=["input_ids", "attention_mask"])
-    return tokenized
 
 
 def evaluate_val_loss(

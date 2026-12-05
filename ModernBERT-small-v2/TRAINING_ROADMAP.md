@@ -28,10 +28,13 @@ Every stage below has one specific job, and each design choice is explained so a
 
 ## Stage 3: MiniLMv2 Relation Distillation (Next Step)
 
-- **Script:** `ModernBERT-small-v2/minilmv2_distill.py`
+- **Script:** `ModernBERT-small-v2/minilmv2_distill.py` (dataset prep & caching in `ModernBERT-small-v2/minilmv2_dataset.py`)
 - **Input Checkpoint:** Output checkpoint from Stage 2B (`mlm-model-unfrozen/final`), with **all student weights unfrozen** (including `tok_embeddings` and Layer zero so the full network can co-adapt).
 - **Output Checkpoint:** `./minilmv2-student/final`
-- **What It Teaches the Model (Internal Engine):** Instead of looking at final sentence vectors, MiniLMv2 works inside the Transformer on raw, unlabeled text packed into exact two-thousand-forty-eight-token chunks (`MAX_LENGTH = 2048`, all-ones attention mask so ModernBERT keeps `Wqkv` hooks three-dimensional with zero padding waste). It teaches your student's final layer (layer eleven) to mimic the post-RoPE Query-Query, Key-Key, and Value-Value attention relations of teacher global layer eighteen using forty-eight relation heads.
+- **What It Teaches the Model (Internal Engine):** Instead of looking at final sentence vectors, MiniLMv2 works inside the Transformer on raw, unlabeled text (the base parquet corpus merged with `gemma4_knowledge.csv`, tokenized to `MAX_LENGTH = 2048` and cached via `minilmv2_dataset.py`). It teaches your student's final layer (layer eleven) to mimic the post-RoPE Query-Query, Key-Key, and Value-Value attention relations of teacher global layer eighteen using forty-eight relation heads.
+- **Why Stage 3 Runs the Teacher On the Fly (vs. Stage 4 Precomputed Vectors):**
+  - **Stage 3 (`minilmv2_distill.py`)** distills internal `48 × seq_len × seq_len` self-attention relation matrices (Q-Q, K-K, V-V) for every sequence. At `seq_len = 2048`, those three matrices would take hundreds of megabytes *per sequence* to store on disk, so the dataset only stores tokenized `input_ids` and `attention_mask`, and the frozen teacher runs **on the fly** during training.
+  - **Stage 4 (`create_distil_dataset.py` + `distil_train.py`)** distills the final 1D pooled sentence embedding vector (a single 384-dim vector per document after PCA). Those 1D vectors are tiny to store on disk, which is why Stage 4 precomputes and caches teacher vectors ahead of time.
 - **How the Pipeline Works:**
   - **Hooking `attn` + Applying RoPE:** `QKVHook` captures both `Wqkv` and `position_embeddings` (`cos`, `sin`) from frozen `teacher.layers[18].attn` (global attention at roughly eighty-six percent depth) and trainable `student.layers[-1].attn`, applies RoPE to Queries and Keys on the sixty-four-dimension heads first (leaving Values unrotated), and then re-splits into forty-eight relation heads.
   - **Forty-Eight Relation Heads (`float32`):** `_to_relation_probs` reshapes `Q`, `K`, and `V` into forty-eight relation heads (sixteen dimensions per head for the seven-hundred-sixty-eight-dim teacher, eight for the three-hundred-eighty-four-dim student), casts to `float32`, and computes scaled dot-product softmax probability maps for the teacher and `F.log_softmax` for the student. Because these maps are sequence-length by sequence-length, the student learns directly from the wider teacher with no projection layer.
@@ -48,6 +51,9 @@ Every stage below has one specific job, and each design choice is explained so a
 - **Output Checkpoint:** `ModernBERT-small-distilled-v2/final`
 - **What It Teaches the Model (Output Search Space):** Aligns the student's final three-hundred-eighty-four-dimension sentence vectors to `gte-modernbert-base`'s embedding geometry using **Cosine Distance plus MSE** (`CosinePlusMSELoss`) against pre-computed teacher embeddings, evaluated on NanoBEIR (`MSMARCO` and `HotpotQA`).
 - **Why It Matters:** Stage 3 aligned the student's internal attention; Stage 4 places the final pooled vectors into the right neighborhood for semantic search.
+- **Watchouts (from `v2.0` MTEB Benchmarks):**
+  - **Teacher Prefix Consistency:** Verify whether `gte-modernbert-base` pre-computations use task prefixes or raw text, so Stage 4 does not bake in a prefix convention that conflicts with Stage 5.
+  - **Symmetric vs. Asymmetric Split:** `v2.0` (which stopped at dense MSE distillation) matched `all-MiniLM-L6-v2` on symmetric paragraph retrieval (`ArguAna`: `0.5067` vs. `0.5017`) but trailed on short-query asymmetric retrieval (`SciFact`, `NFCorpus`, `FiQA2018`). Do not expect Stage 4 alone to close the asymmetric gap—that is Stage 5's job.
 
 ---
 
@@ -56,6 +62,9 @@ Every stage below has one specific job, and each design choice is explained so a
 - **Input Checkpoint:** `ModernBERT-small-distilled-v2/final`
 - **What It Teaches the Model (Precision Ranking):** Following the Nomic Embed recipe, train for **one epoch** on curated query-passage pairs using `search_query` and `search_document` prefixes, InfoNCE loss, and seven randomly sampled hard negatives per query.
 - **Why It Matters:** Teaches the model to separate true answers from "almost-right" distractors that share keywords with the query.
+- **Watchouts:**
+  - **Asymmetric Domain & Query-Length Coverage:** Include diverse short-query-to-long-passage QA pairs (e.g., MS MARCO, Natural Questions, StackExchange/FiQA-style forum QA) so the model generalizes beyond Wikipedia/encyclopedic prose (`v2.0` lagged furthest on `FiQA2018`: `0.1908` vs. `0.3687`).
+  - **Evaluation Prompt Alignment:** Keep the `search_query` and `search_document` prefixes consistent between Stage 5 training, inference, and `mteb` evaluation configs.
 
 ---
 
@@ -63,3 +72,4 @@ Every stage below has one specific job, and each design choice is explained so a
 
 - **Why All Student Weights Stay Unfrozen:** GUIDE is a warm start, not a lock. Because compressing seven hundred sixty-eight dimensions down to three hundred eighty-four is lossy, keeping `tok_embeddings` and Layer zero trainable lets the entire network co-adapt.
 - **Single-A100 VRAM & Optimizer Playbook:** Always use `bfloat16` mixed precision with `sdpa` attention and `gradient_checkpointing` (`use_reentrant=False`). Use `adamw_torch_fused` when VRAM allows, or `adamw_bnb_8bit` if you need to save optimizer memory. For dense distillation (Stage 4), pre-compute teacher embeddings to disk so the teacher does not occupy VRAM during training.
+- **Inference & Benchmarking Precision:** Because `ModernBERT-small-v2` is a 12-layer encoder supporting up to `2,048` tokens (vs. 6-layer / `256`-token baselines like `all-MiniLM-L6-v2`), `FP32` evaluation can be ~3x slower on longer corpora (`FiQA2018`: `205.4s` vs. `67.2s`). Pass `model_kwargs={"torch_dtype": "bfloat16"}` (or `"float16"`) during `mteb` benchmarks and serving.
