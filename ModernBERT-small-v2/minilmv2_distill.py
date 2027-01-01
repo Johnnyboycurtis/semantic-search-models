@@ -1,10 +1,10 @@
 """
 Stage 3: MiniLMv2 Multi-Head Self-Attention Relation Distillation.
 
-Transfers Q-Q, K-K, and V-V self-attention relations from an upper-middle layer
-of Alibaba-NLP/gte-modernbert-base (22 layers, 768-dim, 12 heads) into the final
-layer of ModernBERT-small-v2 (12 layers, 384-dim, 6 heads) using 48 relation heads.
-All student weights remain unfrozen.
+Transfers Q-Q, K-K, and V-V self-attention relations from an upper-middle global layer
+of Alibaba-NLP/gte-modernbert-base (22 layers, 768-dim, 12 heads, layer 18) into the last
+global layer of ModernBERT-small-v2 (12 layers, 384-dim, 6 heads, layer 9) using 48 relation
+heads. All student weights remain unfrozen.
 """
 
 import math
@@ -24,6 +24,7 @@ DATASET_CACHE_DIR = "/home/jonathan/Projects/semantic-search-models/ModernBERT-s
 OUTPUT_DIR = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/minilmv2-student" #"/content/drive/MyDrive/data/models/minilmv2-student"
 
 TEACHER_LAYER_IDX = 18  # Upper-middle global layer (~86% depth of 22-layer teacher, 0-indexed)
+STUDENT_LAYER_IDX = 9   # Last global layer of 12-layer student (matches full_attention + rope_theta=160k)
 RELATION_HEADS = 48     # Decouples 12-head teacher from 6-head student
 MAX_LENGTH = 2048
 BATCH_SIZE = 4
@@ -151,6 +152,19 @@ def minilmv2_relation_loss(
     return total_kl / 3.0
 
 
+def dynamic_trim_collate_fn(batch: list[dict]) -> dict[str, torch.Tensor]:
+    """Stack right-padded sequences and trim trailing padding to the longest item in the batch."""
+    input_ids = torch.stack([item["input_ids"] for item in batch])
+    attention_mask = torch.stack([item["attention_mask"] for item in batch])
+    max_valid = max(1, int(attention_mask.sum(dim=1).max().item()))
+    # Round up to a multiple of 8 (capped at sequence length) for A100 Tensor Core alignment
+    max_valid = min(input_ids.shape[1], ((max_valid + 7) // 8) * 8)
+    return {
+        "input_ids": input_ids[:, :max_valid],
+        "attention_mask": attention_mask[:, :max_valid],
+    }
+
+
 def evaluate_val_loss(
     teacher: nn.Module,
     student: nn.Module,
@@ -175,7 +189,12 @@ def evaluate_val_loss(
                 teacher_hook.position_embeddings,
                 teacher_hook.head_dim,
             )
-            student(input_ids=input_ids, attention_mask=attention_mask)
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=(device.type == "cuda"),
+            ):
+                student(input_ids=input_ids, attention_mask=attention_mask)
             s_rels = compute_self_attention_relations(
                 student_hook.qkv,
                 RELATION_HEADS,
@@ -205,7 +224,7 @@ def main():
 
     print(f"Loading student: {STUDENT_PATH}")
     student = AutoModel.from_pretrained(
-        STUDENT_PATH, dtype=torch.bfloat16, attn_implementation="sdpa"
+        STUDENT_PATH, dtype=torch.float32, attn_implementation="sdpa"
     ).to(device)
     student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     student.train()
@@ -231,6 +250,7 @@ def main():
         drop_last=True,
         pin_memory=True,
         num_workers=4,
+        collate_fn=dynamic_trim_collate_fn,
     )
     val_loader = DataLoader(
         splits["test"],
@@ -239,10 +259,11 @@ def main():
         drop_last=False,
         pin_memory=True,
         num_workers=4,
+        collate_fn=dynamic_trim_collate_fn,
     )
 
     teacher_hook = QKVHook(teacher.layers[TEACHER_LAYER_IDX].attn)
-    student_hook = QKVHook(student.layers[-1].attn)
+    student_hook = QKVHook(student.layers[STUDENT_LAYER_IDX].attn)
 
     optimizer = torch.optim.AdamW(
         student.parameters(),
@@ -276,7 +297,12 @@ def main():
                     teacher_hook.head_dim,
                 )
 
-            student(input_ids=input_ids, attention_mask=attention_mask)
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=(device.type == "cuda"),
+            ):
+                student(input_ids=input_ids, attention_mask=attention_mask)
             s_rels = compute_self_attention_relations(
                 student_hook.qkv,
                 RELATION_HEADS,
