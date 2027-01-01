@@ -22,6 +22,8 @@ DATASET_DIR = "datasets/distillation_train_dataset"
 OUTPUT_DIR = "ModernBERT-small-distilled-v2"
 
 BATCH_SIZE = 64
+MAX_SEQ_LENGTH = 2048
+EVAL_SPLIT_SIZE = 2000
 LEARNING_RATE = 1e-4
 EPOCHS = 2
 COSINE_WEIGHT = 0.5
@@ -57,27 +59,34 @@ def main():
         },
     )
 
-    # 2. Load Student Model (all weights unfrozen)
+    # 2. Load Student Model (float32 master weights; bf16=True handles autocast)
     print(f"Loading Student Model from: {STUDENT_MODEL_PATH}")
     student_model = SentenceTransformer(
         STUDENT_MODEL_PATH,
         model_kwargs={
-            "torch_dtype": torch.bfloat16,
             "attn_implementation": "sdpa",
             "device_map": "cuda",
         },
     )
+    student_model.max_seq_length = MAX_SEQ_LENGTH
     for param in student_model.parameters():
         param.requires_grad = True
 
-    # 3. Load Pre-computed Dataset
+    # 3. Load Pre-computed Dataset & Hold Out MSE Eval Split
     print(f"Loading pre-computed dataset from: {DATASET_DIR}")
-    train_dataset = load_from_disk(DATASET_DIR)
+    full_dataset = load_from_disk(DATASET_DIR)
 
-    if "text" in train_dataset.column_names:
-        train_dataset = train_dataset.rename_column("text", "sentence")
+    if "text" in full_dataset.column_names:
+        full_dataset = full_dataset.rename_column("text", "sentence")
 
-    print(f"Dataset Columns: {train_dataset.column_names}")
+    print(f"Dataset Columns: {full_dataset.column_names}")
+
+    # Hold out EVAL_SPLIT_SIZE rows so mse-dev does not evaluate on training rows.
+    eval_size = min(EVAL_SPLIT_SIZE, max(1, len(full_dataset) // 10))
+    splits = full_dataset.train_test_split(test_size=eval_size, seed=42)
+    train_dataset = splits["train"]
+    eval_sample = splits["test"]
+    print(f"Train rows: {len(train_dataset):,} | Held-out MSE eval rows: {len(eval_sample):,}")
 
     # 4. Prepare Evaluators
     print("Preparing Evaluators...")
@@ -86,7 +95,6 @@ def main():
         batch_size=BATCH_SIZE,
     )
 
-    eval_sample = train_dataset.select(range(min(len(train_dataset), 2000)))
     eval_sentences = eval_sample["sentence"]
     dev_evaluator_mse = evaluation.MSEEvaluator(
         source_sentences=eval_sentences,
@@ -115,6 +123,8 @@ def main():
         optim="adamw_torch_fused",
         bf16=True,
         fp16=False,
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
         eval_strategy="steps",
         eval_steps=1000,
         save_strategy="steps",
