@@ -8,26 +8,24 @@ All student weights remain unfrozen.
 """
 
 import math
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+from datasets import load_from_disk
 from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup
 from transformers.models.modernbert.modeling_modernbert import apply_rotary_pos_emb
-
-from minilmv2_dataset import load_or_build_dataset
 
 # --- Configuration ---
 TEACHER_ID = "Alibaba-NLP/gte-modernbert-base"
 STUDENT_PATH = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/models" #"/content/drive/MyDrive/data/models/mlm-model-unfrozen/final/"
-TRAIN_FILE = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/data/mlm_dataset.parquet" # "/content/drive/MyDrive/data/mlm_dataset.parquet"
-EXTRA_CSV_FILE = "/home/jonathan/Projects/semantic-search-models/data/gemma4_knowledge.csv"
+DATASET_CACHE_DIR = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/data/packed_with_gemma4" # f"/content/drive/MyDrive/data/minilmv2_packed_{MAX_LENGTH}_with_gemma4"
 OUTPUT_DIR = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/minilmv2-student" #"/content/drive/MyDrive/data/models/minilmv2-student"
 
 TEACHER_LAYER_IDX = 18  # Upper-middle global layer (~86% depth of 22-layer teacher, 0-indexed)
 RELATION_HEADS = 48     # Decouples 12-head teacher from 6-head student
 MAX_LENGTH = 2048
-DATASET_CACHE_DIR = "/home/jonathan/Projects/semantic-search-models/ModernBERT-small-v2/mlm/data/packed_with_gemma4" # f"/content/drive/MyDrive/data/minilmv2_packed_{MAX_LENGTH}_with_gemma4"
 BATCH_SIZE = 4
 GRAD_ACCUM_STEPS = 4    # Effective batch size = 16 (32,768 tokens/step)
 LEARNING_RATE = 3e-4
@@ -216,11 +214,14 @@ def main():
 
     tokenizer = AutoTokenizer.from_pretrained(TEACHER_ID)
 
-    # Pack text into exact MAX_LENGTH chunks so there is zero padding waste
-    # and ModernBERT keeps 3D (batch, seq_len, hidden) tensors in Wqkv hooks.
-    tokenized = load_or_build_dataset(
-        TRAIN_FILE, tokenizer, MAX_LENGTH, DATASET_CACHE_DIR, extra_csv_file=EXTRA_CSV_FILE
-    )
+    if not os.path.exists(os.path.join(DATASET_CACHE_DIR, "dataset_info.json")):
+        raise FileNotFoundError(
+            f"Cached dataset not found at {DATASET_CACHE_DIR}. "
+            "Run minilmv2_dataset.py first to build it."
+        )
+    print(f"Loading cached dataset from {DATASET_CACHE_DIR}", flush=True)
+    tokenized = load_from_disk(DATASET_CACHE_DIR)
+    tokenized.set_format(type="torch", columns=["input_ids", "attention_mask"])
     val_size = min(VAL_CHUNKS, max(1, len(tokenized) // 10))
     splits = tokenized.train_test_split(test_size=val_size, seed=42)
     loader = DataLoader(

@@ -41,6 +41,13 @@ Every stage below has one specific job, and each design choice is explained so a
   - **Relation KL-Divergence Loss & Validation:** `minilmv2_relation_loss` uses `F.kl_div(s_log_prob, t_prob, reduction="none")` averaged across Query-Query, Key-Key, and Value-Value, valid tokens, and all forty-eight relation heads (eliminating any `1e-9` clamp dead-zone), with a two-hundred-fifty-six-chunk held-out validation split evaluated every five hundred optimizer steps.
   - **Optimization:** Runs `AdamW` (`lr=3e-4`, `betas=(0.9, 0.98)`, `fused=True`) with gradient clipping at `1.0`, `hook.clear()` after each backward pass, and a cosine schedule over twenty thousand optimizer steps (one thousand warmup steps).
 - **Why It Matters:** It transfers *how the teacher reads and connects tokens* directly into your six-head student without needing matching head counts.
+- **How to Evaluate Stage 3 (And Why Not to Judge It by MTEB / Cosine Similarity Yet):**
+  - **What Stage 3 actually optimizes:** The KL-divergence loss only supervises *relative token-to-token attention patterns* inside the Transformer (`Q·Qᵀ`, `K·Kᵀ`, `V·Vᵀ` dot products at layer 11). Those dot products are **rotation- and scale-invariant** — the student can match the teacher's exact attention geometry while its raw hidden vectors still point in a completely arbitrary coordinate system (not trained for mean-pooling or cosine search).
+  - **What is never trained in Stage 3:** Neither mean-pooling nor contrastive/embedding-space alignment happens here. There is no loss telling the model "put similar sentences close together in 384-dim cosine space" or "push unrelated sentences apart."
+  - **Consequence:** Running MTEB or checking raw cosine similarity directly on `minilmv2-student/final` right after Stage 3 will likely look unimpressive or even worse than a Stage-4-only model — that does **not** mean Stage 3 failed!
+  - **How to actually judge success:**
+    1. **During Stage 3:** Watch `Val Relation KL Loss` (every `500` steps on the held-out `256` examples). It should drop steadily from its initial value (e.g., `~4.9`) and plateau well below it without climbing back up. (It won't reach `0.0` due to the 384-dim/12-layer vs. 768-dim/22-layer capacity gap.)
+    2. **After Stage 4 (the real test):** Run Stage 4 (`distil_train.py`) starting from `minilmv2-student/final` and compare its NanoBEIR (`MSMARCO` / `HotpotQA`) score and convergence speed against your baseline that skipped Stage 3. If Stage 3 worked, Stage 4 should converge faster and/or reach a higher retrieval score.
 
 ---
 
@@ -58,6 +65,9 @@ Every stage below has one specific job, and each design choice is explained so a
 ---
 
 ## Stage 5: Supervised Hard-Negative Fine-Tuning
+
+> [!IMPORTANT]
+> **Data Diversity Reminder (do not skip!):** Stages 3 and 4 rely heavily on `mlm_dataset.parquet` (`5.30M` rows) + `gemma4_knowledge.csv` (`388k` rows, Wiki40B-derived), which skews encyclopedic. For Stage 5, combine the **user's curated use-case query+document dataset** with diverse general asymmetric QA/search datasets (e.g., MS MARCO, Natural Questions, StackExchange/FiQA-style forum QA, scientific/biomedical QA). Watch the sampling ratio if the curated set is much smaller than the general sets, and keep `search_query` / `search_document` prefixes consistent across both.
 
 - **Input Checkpoint:** `ModernBERT-small-distilled-v2/final`
 - **What It Teaches the Model (Precision Ranking):** Following the Nomic Embed recipe, train for **one epoch** on curated query-passage pairs using `search_query` and `search_document` prefixes, InfoNCE loss, and seven randomly sampled hard negatives per query.
