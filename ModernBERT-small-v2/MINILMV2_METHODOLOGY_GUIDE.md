@@ -14,6 +14,8 @@ There are two ways to teach a student from a teacher:
 
 > **Analogy:** Stage 3 teaches an apprentice the *reading comprehension* of an expert reader. Stage 4 teaches them how to *file books onto your library's shelves* (semantic search space).
 
+> **Note — Stage 3 is optional, not mandatory:** You *can* go straight from longer MLM pretraining (Stage 2) to dense vector distillation (Stage 4). Stage 3 is a bet that transferring *how the teacher reads* via dense token-to-token attention supervision gives Stages 4 and 5 a **higher ceiling**, especially on longer documents and harder reasoning. To verify whether it paid off, compare Stage 4 trained from `minilmv2-student/final` against Stage 4 trained directly from `mlm-model-unfrozen/final`.
+
 ---
 
 ## 2. Teacher vs. Student Architectures
