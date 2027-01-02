@@ -202,6 +202,15 @@ You do **not** need to merge pairs and triplets into one table. Pass a **diction
   - **Assigned Loss:** **`CachedGISTEmbedLoss`** (`guide=gte-modernbert-base`, `margin_strategy="relative"`, `margin=0.05`, `contrast_positives=False`).
   - **Why this loss:** Because every batch contains only philosophy questions and passages, multiple rows in a batch can share the same philosopher, essay, or overlapping concept. Using `gte-modernbert-base` as a guide protects against false negatives without forcing related philosophy topics apart.
 
+### Group G: Post-Cutoff World Events (6,356 flattened Q-A pairs from 1,167 articles)
+
+- **16. `johnnyboycurtis/2026-World-Events`**
+  - **Config / Split:** `default` / `train` (1,167 rows, 16.5 MB CSV).
+  - **Raw columns used:** `event`, `web_search_queries` (JSON-encoded list string), `answer_text`.
+  - **Transform:** Parse `web_search_queries` with `json.loads`, flatten both `event` and each search query into separate `(anchor, positive)` pairs against `answer_text`, deduplicate identical queries per row, and prepend task prefixes.
+  - **Assigned Loss:** **`CachedGISTEmbedLoss`** (`guide=gte-modernbert-base`, `margin_strategy="relative"`, `margin=0.05`, `contrast_positives=False`, `mini_batch_size=16`).
+  - **Why this loss:** Multiple queries share the same `answer_text`, and separate events often cover the same country or election cycle. Paired with `BatchSamplers.NO_DUPLICATES`, guide filtering protects against false negatives between closely related 2026 news summaries.
+
 ---
 
 ## 4. Recommended Stage 5 Training Defaults (Single A100)
@@ -225,5 +234,6 @@ You do **not** need to merge pairs and triplets into one table. Pass a **diction
 - **Group D (Scientific & Biomedical):** 230,000 rows (~22%) — `cmnrl_4dir` (SPECTER) + `CachedGISTEmbedLoss` (MIRIAD QA, PubMed, arXiv)
 - **Group E (Long-Context Asymmetric):** 100,000 rows (~9%) — `CachedGISTEmbedLoss` (MIRIAD default) + `cmnrl_4dir` (MLDR) + `cmnrl_hard` / `cmnrl_4dir` (NVDocs-v1)
 - **Group F (Philosophy):** 68,000 rows (~6%) — `CachedGISTEmbedLoss`
+- **Group G (2026 World Events):** 6,356 pairs from 1,167 articles (`event` + `web_search_queries`) (<1%) — `CachedGISTEmbedLoss`
 - **Dropped:** `yahoo-answers` (too noisy), `FinGPT/fingpt-fiqa_qa` (high `BeIR/fiqa` test leakage risk).
-- **Grand Total:** **~1,062,800 rows** (13 distinct Hugging Face repos, 15 dataset configs/splits).
+- **Grand Total:** **~1,069,156 rows** (14 distinct Hugging Face repos, 17 training splits + `philosophy_val`).
